@@ -35,6 +35,7 @@ interface PrintSettings {
   labelWidth: number; // in mm (33 for 33x15)
   labelHeight: number; // in mm (15 for 33x15)
   gapMiddle: number; // in mm (2)
+  col1Offset: number; // in mm (offset for left column independently)
   col2Offset: number; // in mm (1.2 for shifting right column independently)
   marginLeft: number; // in mm (-1.2 for shifting left as requested)
   marginTop: number; // in mm (0)
@@ -47,13 +48,14 @@ interface PrintSettings {
 
 // Default calibrated for Zebra 33x15 mm (2 Kolom): Baris 1 matched to Baris 2, shifted left, right column offset +1.2mm
 const DEFAULT_SETTINGS: PrintSettings = {
-  version: 7,
+  version: 8,
   preset: 'zebra_33x15',
   orientation: 'landscape', // Zebra ZDesigner standard accepted orientation
   rollWidth: 68, // 33mm + 2mm gap + 33mm = 68mm
   labelWidth: 33,
   labelHeight: 15,
   gapMiddle: 2,
+  col1Offset: 0, // Geser kolom kiri 0mm secara default
   col2Offset: 1.2, // Geser kolom kanan 1.2mm ke kanan agar huruf pertama dan barcode kanan tidak terpotong
   marginLeft: -1.2, // Geser ke kiri 1.2mm agar kolom kiri pas di tengah stiker
   marginTop: 0,
@@ -100,11 +102,12 @@ function PrintBarcodeContent() {
           localStorage.setItem('pos_barcode_print_settings', JSON.stringify(DEFAULT_SETTINGS));
           return;
         }
-        // Upgrade to v7 while preserving user-adjusted values if present
+        // Upgrade to v8 while preserving user-adjusted values if present
         const upgraded: PrintSettings = {
           ...DEFAULT_SETTINGS,
           ...parsed,
-          version: 7,
+          version: 8,
+          col1Offset: parsed.col1Offset !== undefined ? parsed.col1Offset : DEFAULT_SETTINGS.col1Offset,
           col2Offset: parsed.col2Offset !== undefined ? parsed.col2Offset : DEFAULT_SETTINGS.col2Offset,
         };
         setSettings(upgraded);
@@ -137,6 +140,7 @@ function PrintBarcodeContent() {
         labelWidth: 33,
         labelHeight: 15,
         gapMiddle: 2,
+        col1Offset: 0,
         col2Offset: 1.2,
         columns: 2,
         marginLeft: -1.2,
@@ -154,6 +158,7 @@ function PrintBarcodeContent() {
         labelWidth: 37,
         labelHeight: 19.5,
         gapMiddle: 2,
+        col1Offset: 0,
         col2Offset: 0,
         columns: 2,
         marginLeft: 0,
@@ -171,6 +176,7 @@ function PrintBarcodeContent() {
         labelWidth: 38,
         labelHeight: 28,
         gapMiddle: 2,
+        col1Offset: 0,
         col2Offset: 0,
         columns: 2,
         marginLeft: 0,
@@ -188,6 +194,7 @@ function PrintBarcodeContent() {
         labelWidth: 38,
         labelHeight: 28,
         gapMiddle: 0,
+        col1Offset: 0,
         col2Offset: 0,
         columns: 1,
         marginLeft: 0,
@@ -422,7 +429,7 @@ function PrintBarcodeContent() {
                     <span>Cetak Barcode Zebra ({settings.labelWidth}x{settings.labelHeight} mm)</span>
                   </h1>
                   <p className="text-[11px] text-slate-500">
-                    Posisi Kiri: {settings.marginLeft} mm • Geser Kanan: {settings.col2Offset > 0 ? `+${settings.col2Offset}` : (settings.col2Offset || 0)} mm • Posisi Atas: {settings.paddingTop} mm
+                    Posisi Kiri: {settings.marginLeft} mm • Geser Kiri: {settings.col1Offset > 0 ? `+${settings.col1Offset}` : (settings.col1Offset || 0)} mm • Geser Kanan: {settings.col2Offset > 0 ? `+${settings.col2Offset}` : (settings.col2Offset || 0)} mm • Posisi Atas: {settings.paddingTop} mm
                   </p>
                 </div>
               </div>
@@ -464,6 +471,44 @@ function PrintBarcodeContent() {
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
+
+                {/* Quick Geser Kolom Kiri Saja (Khusus Stiker Kiri) */}
+                {settings.columns === 2 && (
+                  <div className="flex items-center space-x-1 bg-sky-50/70 px-2 py-1 rounded-xl border border-sky-300">
+                    <span className="text-[10px] font-bold text-sky-800" title="Geser HANYA stiker sebelah kiri (kolom kanan tetap)">
+                      Kolom Kiri:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSettings({
+                          col1Offset: Number(((settings.col1Offset || 0) - 0.3).toFixed(1)),
+                          preset: 'custom',
+                        })
+                      }
+                      className="p-1 bg-white hover:bg-sky-100 border border-sky-300 rounded text-sky-800 transition cursor-pointer"
+                      title="Geser Kolom Kiri ke Kiri (-0.3 mm)"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-xs font-mono font-bold text-sky-900 px-1">
+                      {settings.col1Offset > 0 ? `+${settings.col1Offset}` : (settings.col1Offset || 0)} mm
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSettings({
+                          col1Offset: Number(((settings.col1Offset || 0) + 0.3).toFixed(1)),
+                          preset: 'custom',
+                        })
+                      }
+                      className="p-1 bg-white hover:bg-sky-100 border border-sky-300 rounded text-sky-800 transition cursor-pointer"
+                      title="Geser Kolom Kiri ke Kanan (+0.3 mm)"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* Quick Geser Kolom Kanan Saja (Khusus Stiker Kanan) */}
                 {settings.columns === 2 && (
@@ -613,7 +658,7 @@ function PrintBarcodeContent() {
 
             {/* ADVANCED SETTINGS PANEL (EXPANDABLE) */}
             {showAdvanced && (
-              <div className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 text-xs bg-slate-50/70 p-3 rounded-xl border">
+              <div className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-3 text-xs bg-slate-50/70 p-3 rounded-xl border">
                 <div>
                   <label className="block text-[10px] font-bold text-slate-600 mb-1">
                     Lebar Stiker (mm)
@@ -667,6 +712,25 @@ function PrintBarcodeContent() {
                     }
                     className="w-full px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs"
                     title="Nilai minus (misal -1.2) menggeser stiker lebih ke sebelah kiri"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                    Geser Kolom Kiri (mm)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.2"
+                    value={settings.col1Offset || 0}
+                    onChange={(e) =>
+                      updateSettings({
+                        col1Offset: Number(e.target.value),
+                        preset: 'custom',
+                      })
+                    }
+                    className="w-full px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs"
+                    title="Menggeser HANYA stiker sebelah kiri ke kanan (+) atau ke kiri (-)"
                   />
                 </div>
 
@@ -764,7 +828,7 @@ function PrintBarcodeContent() {
             <div className="mt-2.5 p-2 bg-emerald-50/80 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-start space-x-2">
               <HelpCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
               <div>
-                <span className="font-bold">Tips Penyesuaian Presisi:</span> Gunakan tombol <strong>&quot;Geser Semua&quot;</strong> ({settings.marginLeft} mm) untuk menggeser kedua stiker sekaligus, dan tombol <strong>&quot;Kolom Kanan&quot;</strong> ({settings.col2Offset > 0 ? `+${settings.col2Offset}` : (settings.col2Offset || 0)} mm) untuk menggeser stiker sebelah kanan saja agar huruf pertama &amp; barcode kanan tidak terpotong.
+                <span className="font-bold">Tips Penyesuaian Presisi:</span> Gunakan tombol <strong>&quot;Geser Semua&quot;</strong> ({settings.marginLeft} mm) untuk menggeser kedua stiker sekaligus, tombol <strong>&quot;Kolom Kiri&quot;</strong> ({settings.col1Offset > 0 ? `+${settings.col1Offset}` : (settings.col1Offset || 0)} mm) untuk menggeser stiker sebelah kiri saja, dan tombol <strong>&quot;Kolom Kanan&quot;</strong> ({settings.col2Offset > 0 ? `+${settings.col2Offset}` : (settings.col2Offset || 0)} mm) untuk menggeser stiker sebelah kanan saja agar huruf &amp; barcode tidak terpotong.
               </div>
             </div>
           </div>
@@ -867,6 +931,8 @@ function PrintBarcodeContent() {
                                   textAlign: 'center',
                                   overflow: 'hidden',
                                   margin: '0 auto',
+                                  position: 'relative',
+                                  left: `${settings.col1Offset || 0}mm`,
                                 }}
                               >
                                 {/* Header Info */}

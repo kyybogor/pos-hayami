@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import pool from '@/lib/db';
+import { revertOpnameStockUpdates } from '@/lib/opname';
 import { RowDataPacket } from 'mysql2';
 
 // GET /api/opname/[id] (Get detail for single transaction)
@@ -117,31 +118,7 @@ export async function DELETE(
 
     // IF AUTHORIZED ('s'): Rollback stock in tb_stock & tb_bahan
     if (firstRow.status === 's') {
-      for (const line of existingLines) {
-        const delta = Number(line.stock_opname) || 0;
-        const productName = line.id_product;
-        const modelStr = line.model || '';
-        const ukuranStr = line.ukuran || '';
-        const uomStr = line.uom || 'PCS';
-
-        // Revert tb_stock (subtract delta back)
-        await connection.query(
-          `UPDATE tb_stock 
-           SET stock = stock - ? 
-           WHERE (id_bahan = ? OR id_bahan IN (SELECT id_bahan FROM tb_bahan WHERE nama_bahan = ?)) 
-             AND model = ? AND ukuran = ? AND uom = ?`,
-          [delta, productName, productName, modelStr, ukuranStr, uomStr]
-        );
-
-        // Revert tb_bahan
-        const qtyDozens = Math.round((delta / 12) * 100) / 100;
-        await connection.query(
-          `UPDATE tb_bahan 
-           SET total_qty = total_qty - ?, total_pcs = total_pcs - ? 
-           WHERE nama_bahan = ? OR id_bahan = ?`,
-          [qtyDozens, delta, productName, productName]
-        );
-      }
+      await revertOpnameStockUpdates(connection, id_inv_in, firstRow.id_cabang || '');
     }
 
     // Delete records from inv_adjust_in

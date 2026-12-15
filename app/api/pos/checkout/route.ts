@@ -30,6 +30,7 @@ export async function POST(request: NextRequest) {
       top_hari = 0,
       top = 0,
       split_payments = [],
+      existing_id_transaksi = '',
     } = body;
 
     const cartItems: CartItemInput[] = cart || [];
@@ -112,64 +113,87 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // 2. GENERATE TRANSACTION ID (e.g. SO/2609/0001)
+      // 2. GENERATE OR REUSE TRANSACTION ID (e.g. SO/2609/0001)
       const now = new Date();
       const mm = String(now.getMonth() + 1).padStart(2, '0');
       const yy = String(now.getFullYear()).slice(-2);
 
-      const [setupRows] = await connection.query<RowDataPacket[]>(
-        `SELECT ket3 FROM tb_setup WHERE nama_setup = 'SO' AND ket1 = ? AND ket2 = ?`,
-        [mm, yy]
-      );
+      let id_transaksi = '';
 
-      let seqNo = 1;
-      if (setupRows.length > 0 && setupRows[0].ket3) {
-        seqNo = Number(setupRows[0].ket3);
-      } else {
-        const [maxSoRows] = await connection.query<RowDataPacket[]>(
-          `SELECT id_transaksi FROM tb_barang_keluar WHERE id_transaksi LIKE ? OR id_transaksi LIKE ?`,
-          [`SO/${yy}${mm}/%`, `SO-%/${yy}${mm}/%`]
-        );
-        let maxFoundSo = 0;
-        for (const row of maxSoRows) {
-          const parts = String(row.id_transaksi || '').split('/');
-          const numStr = parts[parts.length - 1];
-          if (/^\d+$/.test(numStr)) {
-            const num = parseInt(numStr, 10);
-            if (!isNaN(num) && num > maxFoundSo) maxFoundSo = num;
-          }
-        }
-        seqNo = maxFoundSo + 1;
-      }
+      if (
+        existing_id_transaksi &&
+        typeof existing_id_transaksi === 'string' &&
+        existing_id_transaksi.trim() !== ''
+      ) {
+        id_transaksi = existing_id_transaksi.trim();
 
-      // Collision check to guarantee unique id_transaksi (Format: SO/YYMM/XXXX)
-      let id_transaksi = `SO/${yy}${mm}/${String(seqNo).padStart(4, '0')}`;
-      let checkSoAttempts = 0;
-      while (checkSoAttempts < 1000) {
-        const [soExist] = await connection.query<RowDataPacket[]>(
-          `SELECT id_transaksi FROM tb_barang_keluar WHERE id_transaksi = ? LIMIT 1`,
+        // Hapus baris draft lama dari tb_barang_keluar untuk id_transaksi ini
+        await connection.query(
+          `DELETE FROM tb_barang_keluar 
+           WHERE id_transaksi = ? AND (status_keluar != 's' OR status_keluar IS NULL OR status_keluar = 'd')`,
           [id_transaksi]
         );
-        if (soExist.length === 0) {
-          break;
-        }
-        seqNo++;
-        id_transaksi = `SO/${yy}${mm}/${String(seqNo).padStart(4, '0')}`;
-        checkSoAttempts++;
-      }
 
-      // Update next SO sequence in tb_setup
-      const nextSoSeq = seqNo + 1;
-      if (setupRows.length > 0) {
+        // Bersihkan data pembayaran lama jika ada
         await connection.query(
-          `UPDATE tb_setup SET ket3 = ? WHERE nama_setup = 'SO' AND ket1 = ? AND ket2 = ?`,
-          [nextSoSeq, mm, yy]
+          `DELETE FROM tb_pembayaran WHERE id_pembayaran = ?`,
+          [id_transaksi]
         );
       } else {
-        await connection.query(
-          `INSERT INTO tb_setup (nama_setup, ket1, ket2, ket3) VALUES ('SO', ?, ?, ?)`,
-          [mm, yy, nextSoSeq]
+        const [setupRows] = await connection.query<RowDataPacket[]>(
+          `SELECT ket3 FROM tb_setup WHERE nama_setup = 'SO' AND ket1 = ? AND ket2 = ?`,
+          [mm, yy]
         );
+
+        let seqNo = 1;
+        if (setupRows.length > 0 && setupRows[0].ket3) {
+          seqNo = Number(setupRows[0].ket3);
+        } else {
+          const [maxSoRows] = await connection.query<RowDataPacket[]>(
+            `SELECT id_transaksi FROM tb_barang_keluar WHERE id_transaksi LIKE ? OR id_transaksi LIKE ?`,
+            [`SO/${yy}${mm}/%`, `SO-%/${yy}${mm}/%`]
+          );
+          let maxFoundSo = 0;
+          for (const row of maxSoRows) {
+            const parts = String(row.id_transaksi || '').split('/');
+            const numStr = parts[parts.length - 1];
+            if (/^\d+$/.test(numStr)) {
+              const num = parseInt(numStr, 10);
+              if (!isNaN(num) && num > maxFoundSo) maxFoundSo = num;
+            }
+          }
+          seqNo = maxFoundSo + 1;
+        }
+
+        // Collision check to guarantee unique id_transaksi (Format: SO/YYMM/XXXX)
+        id_transaksi = `SO/${yy}${mm}/${String(seqNo).padStart(4, '0')}`;
+        let checkSoAttempts = 0;
+        while (checkSoAttempts < 1000) {
+          const [soExist] = await connection.query<RowDataPacket[]>(
+            `SELECT id_transaksi FROM tb_barang_keluar WHERE id_transaksi = ? LIMIT 1`,
+            [id_transaksi]
+          );
+          if (soExist.length === 0) {
+            break;
+          }
+          seqNo++;
+          id_transaksi = `SO/${yy}${mm}/${String(seqNo).padStart(4, '0')}`;
+          checkSoAttempts++;
+        }
+
+        // Update next SO sequence in tb_setup
+        const nextSoSeq = seqNo + 1;
+        if (setupRows.length > 0) {
+          await connection.query(
+            `UPDATE tb_setup SET ket3 = ? WHERE nama_setup = 'SO' AND ket1 = ? AND ket2 = ?`,
+            [nextSoSeq, mm, yy]
+          );
+        } else {
+          await connection.query(
+            `INSERT INTO tb_setup (nama_setup, ket1, ket2, ket3) VALUES ('SO', ?, ?, ?)`,
+            [mm, yy, nextSoSeq]
+          );
+        }
       }
 
       // Calculate total subtotal

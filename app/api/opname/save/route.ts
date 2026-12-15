@@ -3,60 +3,71 @@ import { cookies } from 'next/headers';
 import pool from '@/lib/db';
 import { verifySessionToken } from '@/lib/auth';
 import { getBranchCode } from '@/lib/branch';
-import { RowDataPacket, ResultSetHeader } from 'mysql2';
+import { applyOpnameStockUpdates } from '@/lib/opname';
+import { RowDataPacket } from 'mysql2';
 
-// Helper to generate Next Header Opname ID (e.g. OP-JTG-2609000001)
-async function generateNextOpnameId(branchCode: string): Promise<string> {
+// Helper to generate Next Header Opname ID (e.g. OP-1126-0001)
+async function generateNextOpnameId(): Promise<string> {
   const now = new Date();
-  const yy = String(now.getFullYear()).slice(-2);
   const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const prefixPattern = `OP-${branchCode}-${yy}${mm}%`;
+  const yy = String(now.getFullYear()).slice(-2);
+  // Format: OP-MMYY-SEQUENCE, search all patterns for this month
+  const prefixNew = `OP-${mm}${yy}-%`;
+  const prefixOld = `OP-${yy}${mm}%`;
 
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT MAX(id_inv_in) as maxId FROM inv_adjust_in WHERE id_inv_in LIKE ? OR id_inv_in LIKE ?`,
-    [prefixPattern, `OP-${yy}${mm}%`]
+    `SELECT id_inv_in FROM inv_adjust_in 
+     WHERE id_inv_in LIKE ? OR id_inv_in LIKE ?
+     ORDER BY id_inv_in DESC LIMIT 100`,
+    [prefixNew, prefixOld]
   );
 
-  let sequence = 1;
-  if (rows.length > 0 && rows[0].maxId) {
-    const lastId = String(rows[0].maxId);
-    const match = lastId.match(/\d+$/);
+  let maxSeq = 0;
+  for (const row of rows) {
+    const id = String(row.id_inv_in || '');
+    // Match trailing number sequence
+    const match = id.match(/(\d+)$/);
     if (match) {
-      const numPart = parseInt(match[0], 10);
-      if (!isNaN(numPart)) {
-        sequence = numPart + 1;
+      const num = parseInt(match[1], 10);
+      if (!isNaN(num) && num < 100000 && num > maxSeq) {
+        maxSeq = num;
       }
     }
   }
 
-  return `OP-${branchCode}-${yy}${mm}${String(sequence).padStart(6, '0')}`;
+  const sequence = maxSeq + 1;
+  return `OP-${mm}${yy}-${String(sequence).padStart(4, '0')}`;
 }
 
-// Helper to generate Line Item Opname ID (e.g. IP-JTG-2609000001)
-async function generateNextLineOpnameId(branchCode: string): Promise<string> {
+// Helper to generate Line Item Opname ID (e.g. IP-1126-0001)
+async function generateNextLineOpnameId(): Promise<string> {
   const now = new Date();
-  const yy = String(now.getFullYear()).slice(-2);
   const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const prefixPattern = `IP-${branchCode}-${mm}${yy}%`;
+  const yy = String(now.getFullYear()).slice(-2);
+  const prefixNew = `IP-${mm}${yy}-%`;
+  const prefixOld = `IP${mm}${yy}%`;
 
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT MAX(inv_in_id) as maxId FROM inv_adjust_in WHERE inv_in_id LIKE ? OR inv_in_id LIKE ?`,
-    [prefixPattern, `IP${mm}${yy}%`]
+    `SELECT inv_in_id FROM inv_adjust_in 
+     WHERE inv_in_id LIKE ? OR inv_in_id LIKE ?
+     ORDER BY inv_in_id DESC LIMIT 100`,
+    [prefixNew, prefixOld]
   );
 
-  let sequence = 1;
-  if (rows.length > 0 && rows[0].maxId) {
-    const lastId = String(rows[0].maxId);
-    const match = lastId.match(/\d+$/);
+  let maxSeq = 0;
+  for (const row of rows) {
+    const id = String(row.inv_in_id || '');
+    const match = id.match(/(\d+)$/);
     if (match) {
-      const numPart = parseInt(match[0], 10);
-      if (!isNaN(numPart)) {
-        sequence = numPart + 1;
+      const num = parseInt(match[1], 10);
+      if (!isNaN(num) && num < 100000 && num > maxSeq) {
+        maxSeq = num;
       }
     }
   }
 
-  return `IP-${branchCode}-${mm}${yy}${String(sequence).padStart(6, '0')}`;
+  const sequence = maxSeq + 1;
+  return `IP-${mm}${yy}-${String(sequence).padStart(4, '0')}`;
 }
 
 // POST /api/opname/save
@@ -109,7 +120,7 @@ export async function POST(req: Request) {
     // Generate new Header ID if empty or 'new'
     const isNew = !id_inv_in || id_inv_in === 'new';
     if (isNew) {
-      id_inv_in = await generateNextOpnameId(branchCode);
+      id_inv_in = await generateNextOpnameId();
     }
 
     // Delete existing lines for this header before re-inserting items
@@ -133,11 +144,15 @@ export async function POST(req: Request) {
     // Insert line items
     const nowFormatted = new Date().toISOString().slice(0, 19).replace('T', ' ');
 
+    // Get starting sequence for line IDs once, then increment manually
+    const lineIdBase = await generateNextLineOpnameId();
+    const lineIdMatch = lineIdBase.match(/^(IP-\d{4}-)(\d+)$/);
+    const lineIdPrefix = lineIdMatch ? lineIdMatch[1] : `IP-${String(new Date().getMonth()+1).padStart(2,'0')}${String(new Date().getFullYear()).slice(-2)}-`;
+    let lineSeq = lineIdMatch ? parseInt(lineIdMatch[2], 10) : 1;
+
     for (const item of items) {
-      let inv_in_id = item.inv_in_id;
-      if (!inv_in_id || inv_in_id === 'new') {
-        inv_in_id = await generateNextLineOpnameId(branchCode);
-      }
+      const inv_in_id = `${lineIdPrefix}${String(lineSeq).padStart(4, '0')}`;
+      lineSeq++;
 
       const id_product = item.id_product || item.nama_bahan || '';
       const model = item.model || 'Diskon';
@@ -187,45 +202,19 @@ export async function POST(req: Request) {
       );
     }
 
-    // IF AUTHORIZED ('s'): Execute stock updates
+    // IF AUTHORIZED ('s'): Execute physical stock updates in tb_stock & tb_bahan
     if (currentStatus === 's') {
-      const [allOpnameLines] = await connection.query<RowDataPacket[]>(
-        `SELECT * FROM inv_adjust_in WHERE id_inv_in = ?`,
-        [id_inv_in]
-      );
-
-      for (const line of allOpnameLines) {
-        const delta = Number(line.stock_opname) || 0;
-        const productName = line.id_product;
-        const modelStr = line.model || '';
-        const ukuranStr = line.ukuran || '';
-        const uomStr = line.uom || 'PCS';
-
-        // 1. Update tb_stock
-        await connection.query(
-          `UPDATE tb_stock 
-           SET stock = stock + ?, sts = '0' 
-           WHERE (id_bahan = ? OR id_bahan IN (SELECT id_bahan FROM tb_bahan WHERE nama_bahan = ?)) 
-             AND model = ? AND ukuran = ? AND uom = ?`,
-          [delta, productName, productName, modelStr, ukuranStr, uomStr]
-        );
-
-        // 2. Update tb_bahan
-        const qtyDozens = Math.round((delta / 12) * 100) / 100;
-        await connection.query(
-          `UPDATE tb_bahan 
-           SET total_qty = total_qty + ?, total_pcs = total_pcs + ?, sts = '0' 
-           WHERE nama_bahan = ? OR id_bahan = ?`,
-          [qtyDozens, delta, productName, productName]
-        );
-      }
+      await applyOpnameStockUpdates(connection, id_inv_in, branch, branchCode);
     }
 
     await connection.commit();
 
     return NextResponse.json({
       success: true,
-      message: currentStatus === 's' ? 'Simpan & Otorisasi berhasil!' : 'Simpan Draft berhasil!',
+      message:
+        currentStatus === 's'
+          ? 'Stock Opname berhasil di-otorisasi! Stok di database (tb_stock) telah diperbarui.'
+          : 'Draft opname berhasil disimpan! (Catatan: Stok fisik di tb_stock belum berubah sampai transaksi di-Otorisasi)',
       id_inv_in,
     });
   } catch (error: any) {

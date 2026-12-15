@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import DashboardLayout from '@/components/DashboardLayout';
 import {
@@ -25,6 +25,10 @@ import {
   Lock,
   Building2,
   Package,
+  ShoppingCart,
+  Split,
+  Edit3,
+  Save,
 } from 'lucide-react';
 import SearchableSelect, { SelectOption } from '@/components/SearchableSelect';
 
@@ -45,15 +49,25 @@ interface BarangKeluarTx {
   total_belanja: number;
 }
 
+interface Akun {
+  id_akun: string;
+  tipe: string;
+  bank: string;
+  nama_akun: string;
+  no_akun: string;
+}
+
 interface TxDetailHeader {
   id_transaksi: string;
   tgl_transaksi: string;
+  jatuh_tempo?: number;
   id_customer: string;
   nama_customer: string;
   keterangan: string;
   sales: string;
   akun: string;
   nama_akun: string;
+  disc?: number;
   disc_invoice: number;
   diskon_lusin: number;
   status_keluar: string;
@@ -114,6 +128,18 @@ export default function BarangKeluarPage() {
   const [detailItems, setDetailItems] = useState<TxDetailItem[]>([]);
   const [detailPayments, setDetailPayments] = useState<any[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
+
+  // Edit Payment Method state (matches POS options)
+  const [akuns, setAkuns] = useState<Akun[]>([]);
+  const [isEditingPayment, setIsEditingPayment] = useState(false);
+  const [savingPayment, setSavingPayment] = useState(false);
+  const [editPayMethod, setEditPayMethod] = useState<'CASH' | 'HUTANG'>('CASH');
+  const [editCashAccount, setEditCashAccount] = useState<string>('CASH');
+  const [editTopHari, setEditTopHari] = useState<number>(30);
+  const [editSplitMethod1, setEditSplitMethod1] = useState<string>('CASH');
+  const [editSplitAmount1, setEditSplitAmount1] = useState<number>(0);
+  const [editSplitMethod2, setEditSplitMethod2] = useState<string>('');
+  const [editSplitAmount2, setEditSplitAmount2] = useState<number>(0);
 
   // Void/Delete confirmation modal
   const [voidTxId, setVoidTxId] = useState<string | null>(null);
@@ -215,9 +241,10 @@ export default function BarangKeluarPage() {
 
     const initData = async () => {
       try {
-        const [cRes, uRes] = await Promise.all([
+        const [cRes, uRes, aRes] = await Promise.all([
           fetch('/api/cabang'),
           fetch('/api/auth/me'),
+          fetch('/api/pos/akuns'),
         ]);
         if (cRes.ok) {
           const cJson = await cRes.json();
@@ -232,6 +259,10 @@ export default function BarangKeluarPage() {
               setSelectedCabang(uJson.user.branch);
             }
           }
+        }
+        if (aRes.ok) {
+          const aJson = await aRes.json();
+          if (aJson.success) setAkuns(aJson.data || []);
         }
       } catch (e) {
         console.error('Error init user/cabang:', e);
@@ -303,9 +334,49 @@ export default function BarangKeluarPage() {
     }
   };
 
+  // Payment account options (same mapping as POS)
+  const cashAccountOptions: SelectOption[] = useMemo(() => {
+    return akuns
+      .filter((a) => a.tipe.trim().toUpperCase() !== 'HUTANG')
+      .map((a) => {
+        const t = a.tipe.trim().toUpperCase();
+        const isCash = t === 'CASH';
+        const isSplit = t === 'SPLIT';
+        const val = isCash
+          ? 'CASH'
+          : isSplit
+          ? 'SPLIT'
+          : a.bank && a.bank.trim() !== a.tipe.trim()
+          ? `${a.tipe.trim()} - ${a.bank.trim()}`
+          : a.tipe.trim();
+        const label = isCash
+          ? 'CASH - Kas / Tunai'
+          : isSplit
+          ? 'SPLIT - Pembayaran Terpisah (Split Pay)'
+          : val;
+        const subLabel = isSplit
+          ? 'Kombinasi 2 metode pembayaran (cth: CASH & TRANSFER)'
+          : a.nama_akun && a.nama_akun.trim() !== 'CASH'
+          ? `${a.nama_akun.trim()}${a.no_akun ? ` (${a.no_akun.trim()})` : ''}`
+          : undefined;
+        return { value: val, label, subLabel };
+      });
+  }, [akuns]);
+
+  const splitSubAccountOptions: SelectOption[] = useMemo(() => {
+    return cashAccountOptions.filter((o) => o.value !== 'SPLIT');
+  }, [cashAccountOptions]);
+
+  const detailGrandTotal = useMemo(() => {
+    const sub = detailItems.reduce((acc, it) => acc + (Number(it.subtotal) || 0), 0);
+    const disc = (Number(detailHeader?.disc) || 0) + (Number(detailHeader?.disc_invoice) || 0);
+    return Math.max(0, sub - disc);
+  }, [detailItems, detailHeader]);
+
   // Fetch transaction details
   const handleOpenDetail = async (id_transaksi: string) => {
     setSelectedTxId(id_transaksi);
+    setIsEditingPayment(false);
     setLoadingDetail(true);
     setDetailHeader(null);
     setDetailItems([]);
@@ -326,6 +397,105 @@ export default function BarangKeluarPage() {
       showToast('error', 'Terjadi kesalahan saat memuat detail.');
     } finally {
       setLoadingDetail(false);
+    }
+  };
+
+  const handleOpenEditPayment = () => {
+    if (!detailHeader) return;
+    const rawAkun = (detailHeader.akun || 'CASH').trim();
+    const upperAkun = rawAkun.toUpperCase();
+    const firstOpt = splitSubAccountOptions[0]?.value || 'CASH';
+    const secondOpt = splitSubAccountOptions.find((o) => o.value !== firstOpt)?.value || firstOpt;
+
+    if (upperAkun === 'HUTANG' || upperAkun.startsWith('HUTANG')) {
+      setEditPayMethod('HUTANG');
+      setEditCashAccount('CASH');
+      setEditTopHari(Number(detailHeader.jatuh_tempo) || 30);
+    } else {
+      setEditPayMethod('CASH');
+      const exactMatch = cashAccountOptions.find(
+        (o) => o.value.toUpperCase() === upperAkun
+      );
+      const prefixMatch = !exactMatch
+        ? cashAccountOptions.find((o) => o.value.toUpperCase().startsWith(upperAkun))
+        : null;
+      setEditCashAccount(exactMatch?.value || prefixMatch?.value || rawAkun || 'CASH');
+      setEditTopHari(30);
+    }
+
+    if (upperAkun === 'SPLIT' && detailPayments.length >= 2) {
+      setEditSplitMethod1(detailPayments[0].metode || firstOpt);
+      setEditSplitAmount1(Number(detailPayments[0].nominal) || 0);
+      setEditSplitMethod2(detailPayments[1].metode || secondOpt);
+      setEditSplitAmount2(Number(detailPayments[1].nominal) || 0);
+    } else {
+      const half = Math.round(detailGrandTotal / 2);
+      setEditSplitMethod1(firstOpt);
+      setEditSplitAmount1(half);
+      setEditSplitMethod2(secondOpt);
+      setEditSplitAmount2(Math.max(0, detailGrandTotal - half));
+    }
+
+    setIsEditingPayment(true);
+  };
+
+  const handleSavePaymentMethod = async () => {
+    if (!selectedTxId) return;
+    const isHutangTx = editPayMethod === 'HUTANG';
+    const isSplitTx = !isHutangTx && editCashAccount === 'SPLIT';
+
+    if (isSplitTx) {
+      if (!editSplitMethod1 || !editSplitMethod2) {
+        showToast('error', 'Silakan pilih kedua metode pembayaran untuk SPLIT!');
+        return;
+      }
+      if (editSplitMethod1 === editSplitMethod2) {
+        showToast('error', 'Pilihan metode pembayaran Split 1 dan Split 2 tidak boleh sama!');
+        return;
+      }
+      if (editSplitAmount1 <= 0 || editSplitAmount2 <= 0) {
+        showToast('error', 'Nominal kedua split pembayaran harus lebih besar dari Rp 0!');
+        return;
+      }
+      const totalSplit = editSplitAmount1 + editSplitAmount2;
+      if (totalSplit < detailGrandTotal) {
+        showToast(
+          'error',
+          `Total split (${formatCurrency(totalSplit)}) kurang dari Total Tagihan (${formatCurrency(detailGrandTotal)})!`
+        );
+        return;
+      }
+    }
+
+    setSavingPayment(true);
+    try {
+      const res = await fetch(`/api/barang-keluar/${encodeURIComponent(selectedTxId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          akun: isHutangTx ? 'HUTANG' : isSplitTx ? 'SPLIT' : (editCashAccount || 'CASH'),
+          top_hari: isHutangTx ? (Number(editTopHari) || 30) : 0,
+          cash_amount: isHutangTx ? 0 : isSplitTx ? (editSplitAmount1 + editSplitAmount2) : detailGrandTotal,
+          split_payments: isSplitTx
+            ? [
+                { metode: editSplitMethod1, nominal: editSplitAmount1 },
+                { metode: editSplitMethod2, nominal: editSplitAmount2 },
+              ]
+            : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showToast('success', data.message || 'Metode pembayaran berhasil diubah!');
+        setIsEditingPayment(false);
+        await Promise.all([handleOpenDetail(selectedTxId), fetchTransactions()]);
+      } else {
+        showToast('error', data.message || 'Gagal mengubah metode pembayaran.');
+      }
+    } catch {
+      showToast('error', 'Terjadi kesalahan saat menyimpan metode pembayaran.');
+    } finally {
+      setSavingPayment(false);
     }
   };
 
@@ -623,6 +793,16 @@ export default function BarangKeluarPage() {
                       </td>
                       <td className="py-3.5 px-4 text-center">
                         <div className="flex items-center justify-center space-x-1.5">
+                          {tx.status_keluar !== 's' && (
+                            <button
+                              onClick={() => router.push(`/pos?continue_id=${encodeURIComponent(tx.id_transaksi)}`)}
+                              title="Lanjutkan Transaksi di POS (Keranjang)"
+                              className="p-1.5 rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 transition-colors cursor-pointer"
+                            >
+                              <ShoppingCart className="w-4 h-4" />
+                            </button>
+                          )}
+
                           <button
                             onClick={() => handleOpenDetail(tx.id_transaksi)}
                             title="Lihat Detail"
@@ -755,6 +935,265 @@ export default function BarangKeluarPage() {
                       </div>
                     </div>
 
+                    {/* INLINE EDIT METODE PEMBAYARAN (Sama seperti POS) */}
+                    {isEditingPayment && detailHeader && (
+                      <div className="p-4 bg-white rounded-2xl border-2 border-indigo-200 shadow-xs space-y-3">
+                        <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                          <div className="flex items-center space-x-2">
+                            <div className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg">
+                              <CreditCard className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <h4 className="text-xs font-bold text-slate-800">Ubah Metode Pembayaran</h4>
+                              <p className="text-[11px] text-slate-500">
+                                Total Tagihan: <span className="font-bold text-emerald-700">{formatCurrency(detailGrandTotal)}</span>
+                              </p>
+                            </div>
+                          </div>
+                          {editPayMethod === 'HUTANG' ? (
+                            <span className="px-2.5 py-0.5 bg-rose-100 text-rose-700 font-extrabold text-[10px] rounded-md border border-rose-300 uppercase">
+                              HUTANG (Belum Lunas)
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 font-extrabold text-[10px] rounded-md border border-emerald-300 uppercase">
+                              LUNAS ({editCashAccount})
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+                          {/* 1. Pilih Metode (CASH atau HUTANG) */}
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                              Pilih Metode
+                            </label>
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditPayMethod('CASH')}
+                                className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center space-x-1.5 cursor-pointer ${
+                                  editPayMethod === 'CASH'
+                                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                <CheckCircle2 className={`w-3.5 h-3.5 ${editPayMethod === 'CASH' ? 'text-white' : 'text-slate-400'}`} />
+                                <span>CASH</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditPayMethod('HUTANG')}
+                                className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center space-x-1.5 cursor-pointer ${
+                                  editPayMethod === 'HUTANG'
+                                    ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                <AlertCircle className={`w-3.5 h-3.5 ${editPayMethod === 'HUTANG' ? 'text-white' : 'text-slate-400'}`} />
+                                <span>HUTANG</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* 2. Akun Pembayaran (jika CASH) atau TOP (jika HUTANG) */}
+                          <div>
+                            {editPayMethod === 'CASH' ? (
+                              <div>
+                                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                                  Pembayaran Kemana (Akun)
+                                </label>
+                                <SearchableSelect
+                                  options={cashAccountOptions}
+                                  value={editCashAccount}
+                                  onChange={(val) => {
+                                    setEditCashAccount(val);
+                                    if (val === 'SPLIT' && editSplitAmount1 === 0 && editSplitAmount2 === 0 && detailGrandTotal > 0) {
+                                      const half = Math.round(detailGrandTotal / 2);
+                                      setEditSplitAmount1(half);
+                                      setEditSplitAmount2(detailGrandTotal - half);
+                                    }
+                                  }}
+                                  searchable={false}
+                                />
+                              </div>
+                            ) : (
+                              <div>
+                                <label className="block text-[11px] font-bold text-rose-800 mb-1 flex items-center space-x-1">
+                                  <Calendar className="w-3.5 h-3.5 text-rose-600" />
+                                  <span>TOP / Tempo (Hari)</span>
+                                </label>
+                                <div className="relative">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={editTopHari || ''}
+                                    onChange={(e) => {
+                                      const val = parseInt(e.target.value, 10);
+                                      setEditTopHari(isNaN(val) ? 0 : Math.max(1, val));
+                                    }}
+                                    placeholder="30"
+                                    className="w-full text-xs font-bold text-rose-950 bg-rose-50/70 border border-rose-300 rounded-xl px-3 py-2 pr-14 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                                  />
+                                  <span className="absolute right-3 top-2 text-xs font-bold text-rose-600 pointer-events-none">
+                                    Hari
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* SPLIT Controls (Identik dengan POS) */}
+                        {editPayMethod === 'CASH' && editCashAccount === 'SPLIT' && (
+                          <div className="p-3 bg-gradient-to-br from-emerald-50/90 via-teal-50/40 to-slate-50 border border-emerald-300/80 rounded-2xl space-y-3">
+                            <div className="flex items-center justify-between pb-2 border-b border-emerald-200/70">
+                              <div className="flex items-center space-x-1.5 text-xs font-bold text-emerald-950">
+                                <div className="p-1 bg-emerald-600 text-white rounded-md">
+                                  <Split className="w-3.5 h-3.5" />
+                                </div>
+                                <span>Pilihan SPLIT Pembayaran</span>
+                              </div>
+                              <div className="flex items-center space-x-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const half = Math.round(detailGrandTotal / 2);
+                                    setEditSplitAmount1(half);
+                                    setEditSplitAmount2(detailGrandTotal - half);
+                                  }}
+                                  className="px-2 py-0.5 text-[10px] font-bold text-emerald-700 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 cursor-pointer"
+                                >
+                                  Bagi 50:50
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditSplitAmount2(Math.max(0, detailGrandTotal - editSplitAmount1))}
+                                  className="px-2 py-0.5 text-[10px] font-bold text-emerald-700 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 cursor-pointer"
+                                >
+                                  Hitung Sisa
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {/* Split 1 */}
+                              <div className="bg-white p-2.5 rounded-xl border border-emerald-200/80 space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">Metode 1</span>
+                                  <span className="text-[10px] font-bold text-emerald-700">{formatCurrency(editSplitAmount1)}</span>
+                                </div>
+                                <select
+                                  value={editSplitMethod1}
+                                  onChange={(e) => setEditSplitMethod1(e.target.value)}
+                                  className="w-full text-xs font-semibold text-slate-800 bg-slate-50/70 border border-slate-200 rounded-lg p-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                                >
+                                  {splitSubAccountOptions.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <div className="relative">
+                                  <span className="absolute left-2.5 top-2 text-[11px] font-bold text-slate-400">Rp</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editSplitAmount1 || ''}
+                                    onChange={(e) => {
+                                      const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                      setEditSplitAmount1(val);
+                                      setEditSplitAmount2(Math.max(0, detailGrandTotal - val));
+                                    }}
+                                    placeholder="0"
+                                    className="w-full pl-8 pr-2 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                                  />
+                                </div>
+                              </div>
+
+                              {/* Split 2 */}
+                              <div className="bg-white p-2.5 rounded-xl border border-emerald-200/80 space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">Metode 2</span>
+                                  <span className="text-[10px] font-bold text-emerald-700">{formatCurrency(editSplitAmount2)}</span>
+                                </div>
+                                <select
+                                  value={editSplitMethod2}
+                                  onChange={(e) => setEditSplitMethod2(e.target.value)}
+                                  className="w-full text-xs font-semibold text-slate-800 bg-slate-50/70 border border-slate-200 rounded-lg p-2 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                                >
+                                  {splitSubAccountOptions.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <div className="relative">
+                                  <span className="absolute left-2.5 top-2 text-[11px] font-bold text-slate-400">Rp</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editSplitAmount2 || ''}
+                                    onChange={(e) => {
+                                      const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                      setEditSplitAmount2(val);
+                                    }}
+                                    placeholder="0"
+                                    className="w-full pl-8 pr-2 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                                  />
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between pt-1 text-[11px]">
+                              <div className="text-slate-600 font-medium">
+                                Total Split:{' '}
+                                <span className="font-extrabold text-slate-900">
+                                  {formatCurrency(editSplitAmount1 + editSplitAmount2)}
+                                </span>
+                              </div>
+                              {editSplitAmount1 + editSplitAmount2 === detailGrandTotal ? (
+                                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 font-bold rounded-md text-[10px] border border-emerald-300">
+                                  ✓ Nominal Pas
+                                </span>
+                              ) : editSplitAmount1 + editSplitAmount2 < detailGrandTotal ? (
+                                <span className="px-2 py-0.5 bg-amber-100 text-amber-800 font-bold rounded-md text-[10px] border border-amber-300">
+                                  Kurang: {formatCurrency(detailGrandTotal - (editSplitAmount1 + editSplitAmount2))}
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 bg-blue-100 text-blue-800 font-bold rounded-md text-[10px] border border-blue-300">
+                                  Lebih: {formatCurrency(editSplitAmount1 + editSplitAmount2 - detailGrandTotal)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
+                          <button
+                            type="button"
+                            onClick={() => setIsEditingPayment(false)}
+                            disabled={savingPayment}
+                            className="px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-all cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSavePaymentMethod}
+                            disabled={savingPayment}
+                            className="px-4 py-1.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition-all flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            {savingPayment ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Save className="w-3.5 h-3.5" />
+                            )}
+                            <span>{savingPayment ? 'Menyimpan...' : 'Simpan Pembayaran'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="border border-slate-200 rounded-xl overflow-hidden">
                       <table className="w-full text-left text-xs">
                         <thead>
@@ -798,8 +1237,30 @@ export default function BarangKeluarPage() {
               </div>
 
               {/* Modal Footer */}
-              <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
-                <div className="flex items-center space-x-2">
+              <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {detailHeader?.status_keluar !== 's' && (
+                    <button
+                      onClick={() => router.push(`/pos?continue_id=${encodeURIComponent(selectedTxId || '')}`)}
+                      className="px-3.5 py-2 text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 rounded-xl shadow-xs transition-all flex items-center space-x-1.5 cursor-pointer animate-pulse"
+                    >
+                      <ShoppingCart className="w-4 h-4" />
+                      <span>Lanjutkan di POS (Keranjang)</span>
+                    </button>
+                  )}
+                  {detailHeader && (
+                    <button
+                      onClick={() => (isEditingPayment ? setIsEditingPayment(false) : handleOpenEditPayment())}
+                      className={`px-3.5 py-2 text-xs font-bold text-white rounded-xl shadow-xs transition-all flex items-center space-x-1.5 cursor-pointer ${
+                        isEditingPayment
+                          ? 'bg-slate-600 hover:bg-slate-700'
+                          : 'bg-indigo-600 hover:bg-indigo-700'
+                      }`}
+                    >
+                      <Edit3 className="w-4 h-4" />
+                      <span>{isEditingPayment ? 'Tutup Edit Bayar' : 'Ubah Metode Pembayaran'}</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => window.open(`/print/invoice?id_transaksi=${encodeURIComponent(selectedTxId || '')}`, '_blank')}
                     className="px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs transition-all flex items-center space-x-1.5 cursor-pointer"
@@ -824,7 +1285,10 @@ export default function BarangKeluarPage() {
                 </div>
 
                 <button
-                  onClick={() => setSelectedTxId(null)}
+                  onClick={() => {
+                    setIsEditingPayment(false);
+                    setSelectedTxId(null);
+                  }}
                   className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 hover:bg-slate-200/70 rounded-xl transition-all"
                 >
                   Tutup

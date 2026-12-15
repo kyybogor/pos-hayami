@@ -9,7 +9,7 @@ export interface SelectOption {
   subLabel?: string;
 }
 
-interface SearchableSelectProps {
+export interface SearchableSelectProps {
   options: SelectOption[];
   value: string;
   onChange: (value: string) => void;
@@ -24,7 +24,7 @@ interface SearchableSelectProps {
   onAdd?: () => void;
   onEdit?: () => void;
   clearable?: boolean;
-  onSearch?: (query: string) => void;
+  onSearch?: (query: string) => void | Promise<any>;
   loading?: boolean;
 }
 

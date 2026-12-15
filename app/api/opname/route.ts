@@ -67,8 +67,8 @@ export async function GET(req: Request) {
         MAX(create_date) as create_date
       FROM inv_adjust_in
       ${whereClause}
-      GROUP BY id_inv_in
-      ORDER BY id_inv_in DESC
+      GROUP BY id_inv_in, inv_date, status, keterangan, id_cabang, by_user_pajak
+      ORDER BY MAX(create_date) DESC, id_inv_in DESC
       LIMIT ? OFFSET ?
     `;
     const headerParams = [...params, limit, offset];

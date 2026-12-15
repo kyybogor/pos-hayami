@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState, Suspense } from 'react';
+import React, { useEffect, useState, Suspense, useMemo } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Printer, ArrowLeft, RefreshCw } from 'lucide-react';
 
@@ -48,8 +48,51 @@ function PrintInvoiceContent() {
   const id_transaksi = searchParams.get('id_transaksi') || '';
 
   const [data, setData] = useState<{ header: HeaderData; items: ItemData[]; payments?: PaymentData[] } | null>(null);
+  const [branchInfo, setBranchInfo] = useState<{ alamat: string; nomor_telepon: string }>({ alamat: '', nomor_telepon: '' });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Group line items by id_bahan (tipe) dan ukuran for POS Receipt — must be before any early returns (Rules of Hooks)
+  const groupedBahanItems = useMemo(() => {
+    if (!data) return [];
+    const map: Record<
+      string,
+      {
+        id_bahan: string;
+        ukuran: string;
+        qty: number;
+        uom: string;
+        harga: number;
+        subtotal: number;
+      }
+    > = {};
+
+    for (const it of data.items) {
+      const bahanKey = (it.id_bahan || 'LAIN-LAIN').trim();
+      const ukuranKey = (it.ukuran || '').trim();
+      const qty = Number(it.qty) || 0;
+      const price = Number(it.harga) || 0;
+      const subtotal = Number(it.subtotal) || qty * price;
+      const uom = it.uom || 'PCS';
+
+      const groupKey = `${bahanKey}___${ukuranKey}___${price}`;
+
+      if (!map[groupKey]) {
+        map[groupKey] = {
+          id_bahan: bahanKey,
+          ukuran: ukuranKey,
+          qty,
+          uom,
+          harga: price,
+          subtotal,
+        };
+      } else {
+        map[groupKey].qty += qty;
+        map[groupKey].subtotal += subtotal;
+      }
+    }
+    return Object.values(map);
+  }, [data]);
 
   useEffect(() => {
     if (!id_transaksi) {
@@ -60,8 +103,20 @@ function PrintInvoiceContent() {
 
     async function fetchDetail() {
       try {
-        const res = await fetch(`/api/barang-keluar/${encodeURIComponent(id_transaksi)}`);
+        const [res, meRes] = await Promise.all([
+          fetch(`/api/barang-keluar/${encodeURIComponent(id_transaksi)}`),
+          fetch('/api/auth/me').catch(() => null),
+        ]);
         const json = await res.json();
+        if (meRes && meRes.ok) {
+          const meJson = await meRes.json().catch(() => null);
+          if (meJson?.authenticated && meJson.user) {
+            setBranchInfo({
+              alamat: meJson.user.cabang_alamat || '',
+              nomor_telepon: meJson.user.cabang_telepon || '',
+            });
+          }
+        }
         if (json.success) {
           setData(json.data);
           // Auto trigger window print once loaded
@@ -109,11 +164,17 @@ function PrintInvoiceContent() {
   const totalQtyPcs = items.reduce((acc, it) => acc + (Number(it.qty) || 0), 0);
   const totalLusin = totalQtyPcs / 12;
 
-  const diskonLusinNominal = totalLusin * (Number(header.diskon_lusin) || 0);
-  const totalDiskon = (Number(header.disc_invoice) || 0) + (Number(header.disc) || 0) + diskonLusinNominal;
+  // Header disc holds diskon_lusin total
+  const diskonLusinTotal =
+    Number(header.disc) > 0
+      ? Number(header.disc)
+      : totalLusin * (Number(header.diskon_lusin) || 0);
+  const diskonInvoice = Number(header.disc_invoice) || 0;
+  const totalDiskon = diskonLusinTotal + diskonInvoice;
   const grandTotal = Math.max(0, subtotalAll - totalDiskon);
 
-  const cashPaid = header.cash > 0 ? header.cash : grandTotal;
+  const rawCash = Number(header.cash) || 0;
+  const cashPaid = rawCash > 0 ? rawCash : grandTotal;
   const changeAmount = Math.max(0, cashPaid - grandTotal);
 
   const parseSafeDate = (dStr?: string) => {
@@ -250,6 +311,16 @@ function PrintInvoiceContent() {
                   <small className="block mt-3.5 tracking-[2px] text-[#666] font-bold text-[9px] whitespace-nowrap">
                     WEAR · GROW · PLAY
                   </small>
+                  {(branchInfo.alamat || branchInfo.nomor_telepon) && (
+                    <div className="mt-2 text-[10.5px] leading-snug text-slate-700">
+                      {branchInfo.alamat && (
+                        <div className="whitespace-pre-line">{branchInfo.alamat}</div>
+                      )}
+                      {branchInfo.nomor_telepon && (
+                        <div className="mt-0.5">Telp: {branchInfo.nomor_telepon}</div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="address leading-relaxed text-[13px]">
@@ -442,11 +513,11 @@ function PrintInvoiceContent() {
             <h1 className="font-extrabold text-xs uppercase tracking-wider text-slate-900">
               Hayami Indonesia
             </h1>
-            <p className="text-[10px] leading-tight text-slate-700 font-medium">
-              Toko Hayami Jatinegara
-              <br />
-              Jakarta, Indonesia
-            </p>
+            {branchInfo.alamat && (
+              <p className="text-[10px] leading-tight text-slate-700 font-medium whitespace-pre-line">
+                {branchInfo.alamat}
+              </p>
+            )}
           </div>
 
           <div className="my-2 border-b border-dashed border-slate-400" />
@@ -481,21 +552,21 @@ function PrintInvoiceContent() {
 
           <div className="my-2 border-b border-dashed border-slate-400" />
 
-          {/* Line Items */}
+          {/* Line Items (Digabung per Tipe / id_bahan dan Ukuran) */}
           <div className="space-y-2 text-[10px]">
-            {items.map((item, idx) => {
-              const itemTotal = Number(item.subtotal) || (item.qty * item.harga);
+            {groupedBahanItems.map((g, idx) => {
+              const displayName = g.ukuran ? `${g.id_bahan} - ${g.ukuran}` : g.id_bahan;
               return (
                 <div key={idx} className="space-y-0.5">
                   <div className="font-bold text-slate-900 break-words leading-tight">
-                    {idx + 1}. {item.id_bahan} - {item.model} ({item.ukuran})
+                    {idx + 1}. {displayName}
                   </div>
                   <div className="flex justify-between items-baseline gap-1 text-slate-700 pl-2">
                     <span className="shrink-0">
-                      {item.qty} {item.uom} x Rp {item.harga.toLocaleString('id-ID')}
+                      {g.qty} {g.uom && g.uom !== 'PCS' ? `${g.uom} ` : ''}x Rp {g.harga.toLocaleString('id-ID')}
                     </span>
                     <span className="font-semibold text-right shrink-0">
-                      Rp {itemTotal.toLocaleString('id-ID')}
+                      Rp {g.subtotal.toLocaleString('id-ID')}
                     </span>
                   </div>
                 </div>
@@ -503,51 +574,66 @@ function PrintInvoiceContent() {
             })}
           </div>
 
-          {/* Customer Lusin Discount */}
-          {diskonLusinNominal > 0 && (
-            <div className="mt-1.5 pt-1.5 border-t border-dashed border-slate-300 text-[10px] space-y-0.5">
-              <div className="font-semibold text-slate-800">Diskon/Lusin Customer</div>
-              <div className="flex justify-between items-baseline gap-1 text-slate-700 pl-2">
-                <span className="shrink-0">{totalLusin.toFixed(2)} Ls x -Rp {header.diskon_lusin.toLocaleString('id-ID')}</span>
-                <span className="font-semibold text-rose-600 shrink-0">-Rp {diskonLusinNominal.toLocaleString('id-ID')}</span>
-              </div>
-            </div>
-          )}
-
-          {/* Invoice Discount */}
-          {header.disc_invoice > 0 && (
-            <div className="mt-1 text-[10px] flex justify-between items-baseline gap-1 text-slate-800">
-              <span className="font-semibold shrink-0">Diskon Invoice:</span>
-              <span className="font-semibold text-rose-600 shrink-0">-Rp {header.disc_invoice.toLocaleString('id-ID')}</span>
-            </div>
-          )}
-
           <div className="my-2 border-b border-dashed border-slate-400" />
 
-          {/* Total & Payment Summary */}
+          {/* Total & Payment Summary (Urut: Total -> Diskon -> Total Setelah Diskon -> Pembayaran) */}
           <div className="space-y-1 text-[10px]">
-            <div className="flex justify-between items-baseline font-extrabold text-xs text-slate-900">
+            {/* 1. Total Sebelum Diskon */}
+            <div className="flex justify-between items-baseline font-bold text-slate-900">
               <span>Total:</span>
-              <span className="shrink-0">Rp {grandTotal.toLocaleString('id-ID')}</span>
+              <span className="shrink-0">Rp {subtotalAll.toLocaleString('id-ID')}</span>
             </div>
+
+            {/* 2. Rincian Diskon jika ada */}
+            {diskonLusinTotal > 0 && (
+              <div className="flex justify-between items-baseline text-slate-800">
+                <span className="shrink-0">Diskon/Lusin ({totalLusin.toFixed(2)} Ls):</span>
+                <span className="font-semibold text-rose-600 shrink-0">
+                  -Rp {diskonLusinTotal.toLocaleString('id-ID')}
+                </span>
+              </div>
+            )}
+
+            {diskonInvoice > 0 && (
+              <div className="flex justify-between items-baseline text-slate-800">
+                <span className="shrink-0">Diskon Invoice:</span>
+                <span className="font-semibold text-rose-600 shrink-0">
+                  -Rp {diskonInvoice.toLocaleString('id-ID')}
+                </span>
+              </div>
+            )}
+
+            {/* 3. Total Setelah Diskon */}
+            {totalDiskon > 0 && (
+              <div className="flex justify-between items-baseline font-extrabold text-xs text-slate-900 pt-1 border-t border-dashed border-slate-300">
+                <span>Total Setelah Diskon:</span>
+                <span className="shrink-0">Rp {grandTotal.toLocaleString('id-ID')}</span>
+              </div>
+            )}
+
+            {/* 4. Pembayaran (CASH / SPLIT / BCA / dll) */}
             {header.akun === 'SPLIT' && payments.length > 0 ? (
               payments.map((p, pIdx) => (
-                <div key={pIdx} className="flex justify-between items-baseline">
-                  <span>{p.metode}:</span>
+                <div key={pIdx} className="flex justify-between items-baseline text-slate-700">
+                  <span>Bayar ({p.metode}):</span>
                   <span className="shrink-0">Rp {Number(p.nominal).toLocaleString('id-ID')}</span>
                 </div>
               ))
             ) : (
-              <div className="flex justify-between items-baseline">
-                <span>{header.nama_akun || header.akun || 'CASH'}:</span>
+              <div className="flex justify-between items-baseline text-slate-700">
+                <span>Bayar ({header.nama_akun || header.akun || 'CASH'}):</span>
                 <span className="shrink-0">Rp {cashPaid.toLocaleString('id-ID')}</span>
               </div>
             )}
-            <div className="flex justify-between items-baseline">
+
+            {/* Kembalian */}
+            <div className="flex justify-between items-baseline text-slate-700">
               <span>Kembalian:</span>
               <span className="shrink-0">Rp {changeAmount.toLocaleString('id-ID')}</span>
             </div>
-            <div className="flex justify-between items-baseline pt-1 font-semibold text-slate-700">
+
+            {/* 5. Total Lusin */}
+            <div className="flex justify-between items-baseline pt-1 font-semibold text-slate-700 border-t border-dashed border-slate-200">
               <span>Total Lusin:</span>
               <span className="shrink-0">{totalLusin.toFixed(2)} Ls</span>
             </div>

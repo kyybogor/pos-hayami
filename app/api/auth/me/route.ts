@@ -50,6 +50,16 @@ export async function GET() {
     } else if (!session.tipe) {
       session.tipe = 'offline';
     }
+    if (session.branch) {
+      const [cabangRows] = await pool.query<RowDataPacket[]>(
+        'SELECT alamat, nomor_telepon FROM tb_cabang WHERE LOWER(TRIM(nama_cabang)) = LOWER(TRIM(?)) OR CAST(id_cabang AS CHAR) = TRIM(?) LIMIT 1',
+        [session.branch, session.branch]
+      );
+      if (cabangRows[0]) {
+        session.cabang_alamat = cabangRows[0].alamat || '';
+        session.cabang_telepon = cabangRows[0].nomor_telepon || '';
+      }
+    }
   } catch (err) {
     console.error('Error fetching role/tipe in auth/me:', err);
   }

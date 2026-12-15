@@ -98,6 +98,11 @@ export default function StockOpnamePage() {
   const [deleteTargetId, setDeleteTargetId] = useState<string>('');
   const [deleting, setDeleting] = useState(false);
 
+  // Authorize modal state
+  const [authorizeModalOpen, setAuthorizeModalOpen] = useState(false);
+  const [authorizingId, setAuthorizingId] = useState<string>('');
+  const [authorizing, setAuthorizing] = useState(false);
+
   // Toast alert
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -421,9 +426,29 @@ export default function StockOpnamePage() {
 
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      // Don't intercept if user is typing in a textarea or number input (e.g. Qty Baru or Keterangan)
-      if (target && (target.tagName === 'TEXTAREA' || target.getAttribute('type') === 'number')) {
-        return;
+      // Don't intercept if user is typing in a textarea, number input, or any text input / search field
+      if (target) {
+        const tagName = target.tagName;
+        const inputType = target.getAttribute('type');
+        const isTextInput =
+          tagName === 'TEXTAREA' ||
+          tagName === 'SELECT' ||
+          (tagName === 'INPUT' && (
+            !inputType ||
+            inputType === 'text' ||
+            inputType === 'search' ||
+            inputType === 'number' ||
+            inputType === 'email' ||
+            inputType === 'password'
+          )) ||
+          target.getAttribute('role') === 'combobox' ||
+          target.getAttribute('role') === 'listbox' ||
+          target.getAttribute('role') === 'option' ||
+          target.getAttribute('role') === 'searchbox' ||
+          target.isContentEditable;
+        if (isTextInput && target !== barcodeInputRef.current) {
+          return;
+        }
       }
 
       const isCtrlOrMeta = e.ctrlKey || e.metaKey;
@@ -473,7 +498,14 @@ export default function StockOpnamePage() {
         if (target === barcodeInputRef.current) {
           barcodeBuffer += e.key;
         } else {
-          // If focus is NOT on barcode input, focus it and redirect characters into it
+          // Only redirect to barcode if no interactive element is focused (physical scanner scenario)
+          // If focus is on body/document (scanner), redirect characters into barcode input
+          const activeTag = (document.activeElement?.tagName || '').toUpperCase();
+          const isNonInteractiveFocus = !document.activeElement || activeTag === 'BODY' || activeTag === 'DIV' || activeTag === 'SPAN';
+          if (!isNonInteractiveFocus) {
+            // User is typing in some other element — do not redirect
+            return;
+          }
           if (timeDiff > 120) {
             barcodeBuffer = e.key;
           } else {
@@ -637,6 +669,30 @@ export default function StockOpnamePage() {
       showToast('error', 'Gagal terhubung ke server.');
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleConfirmAuthorize = async () => {
+    if (!authorizingId) return;
+    setAuthorizing(true);
+    try {
+      const res = await fetch(`/api/opname/${encodeURIComponent(authorizingId)}/authorize`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+
+      if (res.ok && data.success) {
+        showToast('success', data.message || 'Stock Opname berhasil di-otorisasi!');
+        setAuthorizeModalOpen(false);
+        setAuthorizingId('');
+        fetchTransactions();
+      } else {
+        showToast('error', data.message || 'Gagal mengotorisasi Stock Opname.');
+      }
+    } catch {
+      showToast('error', 'Gagal terhubung ke database.');
+    } finally {
+      setAuthorizing(false);
     }
   };
 
@@ -914,14 +970,27 @@ export default function StockOpnamePage() {
                                 <span>Lihat</span>
                               </button>
                             ) : (
-                              <button
-                                onClick={() => handleOpenEditModal(tx.id_inv_in, false)}
-                                className="inline-flex items-center space-x-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg text-[11px] font-medium transition-all cursor-pointer"
-                                title="Ubah Draft"
-                              >
-                                <Edit className="w-3.5 h-3.5" />
-                                <span>Ubah</span>
-                              </button>
+                              <>
+                                <button
+                                  onClick={() => {
+                                    setAuthorizingId(tx.id_inv_in);
+                                    setAuthorizeModalOpen(true);
+                                  }}
+                                  className="inline-flex items-center space-x-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold transition-all cursor-pointer shadow-xs"
+                                  title="Otorisasi & Terapkan Perubahan ke tb_stock"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>Otorisasi</span>
+                                </button>
+                                <button
+                                  onClick={() => handleOpenEditModal(tx.id_inv_in, false)}
+                                  className="inline-flex items-center space-x-1 px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-medium transition-all cursor-pointer"
+                                  title="Ubah Draft"
+                                >
+                                  <Edit className="w-3.5 h-3.5" />
+                                  <span>Ubah</span>
+                                </button>
+                              </>
                             )}
 
                             <button
@@ -1261,6 +1330,15 @@ export default function StockOpnamePage() {
                     </tbody>
                   </table>
                 </div>
+
+                {!isReadOnly && (
+                  <div className="mt-3 flex items-start space-x-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-amber-900 text-xs">
+                    <AlertCircle className="w-4 h-4 text-amber-600 mt-0.5 flex-shrink-0" />
+                    <div className="leading-relaxed">
+                      <strong>Penting:</strong> Untuk langsung memperbarui jumlah stok di tabel database (<code>tb_stock</code>), klik tombol hijau <strong>&quot;Simpan &amp; Otorisasi (Update Stok)&quot;</strong>. Jika memilih <strong>&quot;Simpan (Draft)&quot;</strong>, data hanya tersimpan sebagai draft dan stok fisik di <code>tb_stock</code> <em>belum akan berubah</em> sampai Anda menekan tombol Otorisasi.
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1269,29 +1347,33 @@ export default function StockOpnamePage() {
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}
-                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl font-semibold transition-all cursor-pointer"
+                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl font-semibold transition-all cursor-pointer text-xs"
               >
                 {isReadOnly ? 'Tutup' : 'Kembali'}
               </button>
 
               {!isReadOnly && (
-                <div className="flex space-x-2">
+                <div className="flex items-center space-x-2.5">
                   <button
                     type="button"
                     disabled={submitting}
                     onClick={() => handleSave('d')}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl font-semibold transition-all cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center space-x-1.5 px-4 py-2 bg-white hover:bg-slate-100 active:bg-slate-200 text-slate-700 border border-slate-300 rounded-xl font-semibold text-xs transition-all cursor-pointer disabled:opacity-50"
+                    title="Simpan sebagai draft sementara tanpa mengubah stok fisik di tb_stock"
                   >
-                    {submitting ? 'Menyimpan...' : 'Simpan (Draft)'}
+                    <Clock className="w-4 h-4 text-slate-500" />
+                    <span>{submitting ? 'Menyimpan...' : 'Simpan (Draft)'}</span>
                   </button>
 
                   <button
                     type="button"
                     disabled={submitting}
                     onClick={() => handleSave('s')}
-                    className="px-4 py-2 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white rounded-xl font-semibold transition-all cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center space-x-1.5 px-5 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl font-bold text-xs transition-all shadow-sm cursor-pointer disabled:opacity-50"
+                    title="Simpan transaksi dan langsung terapkan penyesuaian stok ke tb_stock"
                   >
-                    {submitting ? 'Menyimpan...' : 'Simpan & Otorisasi'}
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{submitting ? 'Menyimpan & Update Stok...' : 'Simpan & Otorisasi (Update Stok)'}</span>
                   </button>
                 </div>
               )}
@@ -1332,6 +1414,60 @@ export default function StockOpnamePage() {
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-semibold text-xs transition-all cursor-pointer disabled:opacity-50"
               >
                 {deleting ? 'Menghapus...' : 'Ya, Hapus'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* AUTHORIZE CONFIRMATION MODAL */}
+      {authorizeModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4 animate-in fade-in duration-200">
+          <div className="bg-white w-full max-w-md rounded-2xl p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center space-x-3 text-emerald-600">
+              <div className="p-3 bg-emerald-100 rounded-xl">
+                <CheckCircle2 className="w-6 h-6 text-emerald-600" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-800 text-base">Otorisasi Stock Opname</h3>
+                <p className="text-xs text-slate-500">Terapkan perubahan stok fisik ke tb_stock</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Apakah Anda yakin ingin mengotorisasi transaksi Stock Opname{' '}
+              <strong className="font-mono text-slate-800">{authorizingId}</strong>?
+              Stok fisik barang pada tabel <code>tb_stock</code> akan langsung diperbarui secara permanen.
+            </p>
+
+            <div className="flex items-center justify-end space-x-3 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthorizeModalOpen(false);
+                  setAuthorizingId('');
+                }}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-semibold text-xs transition-all cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={authorizing}
+                onClick={handleConfirmAuthorize}
+                className="inline-flex items-center space-x-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition-all cursor-pointer disabled:opacity-50 shadow-sm"
+              >
+                {authorizing ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Mengotorisasi...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Ya, Otorisasi Sekarang</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

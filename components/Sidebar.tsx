@@ -72,7 +72,7 @@ export default function Sidebar({
   const isMasterActive = pathname.startsWith('/master-') || pathname.startsWith('/log-user');
   const isBarangMasukActive = pathname.startsWith('/barang-masuk-') || pathname.startsWith('/purchase-order');
   const isBarangKeluarActive = pathname.startsWith('/barang-keluar') || pathname.startsWith('/pos') || pathname.startsWith('/retur-barang');
-  const isInventoryActive = pathname.startsWith('/inventory-list') || pathname.startsWith('/stock-card-') || pathname.startsWith('/transfer-stock') || pathname.startsWith('/opname') || pathname.startsWith('/move-location');
+  const isInventoryActive = pathname.startsWith('/inventory-list') || pathname.startsWith('/set-price-list') || pathname.startsWith('/stock-card-') || pathname.startsWith('/transfer-stock') || pathname.startsWith('/opname') || pathname.startsWith('/move-location');
   const isLaporanActive = pathname.startsWith('/laporan-') || pathname.startsWith('/rekapitulasi-') || pathname.startsWith('/stock-detail') || pathname.startsWith('/barang-retur-rekap');
   const isAkuntingActive = pathname.startsWith('/petty-cash') || pathname.startsWith('/akunting') || pathname.startsWith('/laporan-piutang') || pathname.startsWith('/closing-harian') || pathname.startsWith('/penerimaan-harian') || pathname.startsWith('/laporan-pengeluaran');
 
@@ -94,7 +94,7 @@ export default function Sidebar({
     if (pathname.startsWith('/barang-keluar') || pathname.startsWith('/pos') || pathname.startsWith('/retur-barang')) {
       setBarangKeluarExpanded(true);
     }
-    if (pathname.startsWith('/inventory-list') || pathname.startsWith('/stock-card-') || pathname.startsWith('/transfer-stock') || pathname.startsWith('/opname') || pathname.startsWith('/move-location')) {
+    if (pathname.startsWith('/inventory-list') || pathname.startsWith('/set-price-list') || pathname.startsWith('/stock-card-') || pathname.startsWith('/transfer-stock') || pathname.startsWith('/opname') || pathname.startsWith('/move-location')) {
       setInventoryExpanded(true);
     }
     if (pathname.startsWith('/laporan-') || pathname.startsWith('/rekapitulasi-') || pathname.startsWith('/stock-detail') || pathname.startsWith('/barang-retur-rekap')) {
@@ -131,6 +131,7 @@ export default function Sidebar({
     isSuperAdmin ||
     [
       '/inventory-list',
+      '/set-price-list',
       '/stock-card-detail',
       '/stock-card-general',
       '/transfer-stock',
@@ -545,6 +546,20 @@ export default function Sidebar({
                     >
                       <Boxes className={`w-4 h-4 ${pathname.startsWith('/inventory-list') ? 'text-white' : 'text-slate-400'}`} />
                       <span>Inventory List</span>
+                    </Link>
+                  )}
+
+                  {canAccess('/set-price-list') && (
+                    <Link
+                      href="/set-price-list"
+                      className={`flex items-center space-x-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                        pathname === '/set-price-list' || pathname.startsWith('/set-price-list')
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                      }`}
+                    >
+                      <Tag className={`w-4 h-4 ${pathname.startsWith('/set-price-list') ? 'text-white' : 'text-slate-400'}`} />
+                      <span>Set Price List</span>
                     </Link>
                   )}
 

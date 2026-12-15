@@ -217,6 +217,14 @@ export const SYSTEM_MENUS: MenuItem[] = [
     description: 'Daftar sisa stok real-time seluruh barang di cabang',
   },
   {
+    id: 'set-price-list',
+    name: 'Set Price List',
+    path: '/set-price-list',
+    category: 'inventory',
+    icon: 'Tag',
+    description: 'Pengaturan dan pembaruan daftar harga barang (Price List)',
+  },
+  {
     id: 'stock-card-detail',
     name: 'Stock Card Detail',
     path: '/stock-card-detail',

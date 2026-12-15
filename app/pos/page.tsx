@@ -31,6 +31,7 @@ import {
   Layers,
   Tag,
   Split,
+  Banknote,
 } from 'lucide-react';
 import SearchableSelect, { SelectOption } from '@/components/SearchableSelect';
 
@@ -117,6 +118,9 @@ export interface PendingCartItem {
   splitAmount1?: number;
   splitMethod2?: string;
   splitAmount2?: number;
+  isDbDraft?: boolean;
+  id_transaksi?: string;
+  id_cabang?: string;
 }
 
 // Function to calculate custom price based on customer type percentage and rounding rules
@@ -210,6 +214,7 @@ export default function PosPage() {
   );
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [akuns, setAkuns] = useState<Akun[]>([]);
+  const [branchInfo, setBranchInfo] = useState<{ alamat: string; nomor_telepon: string }>({ alamat: '', nomor_telepon: '' });
   const [custTypes, setCustTypes] = useState<CustType[]>([]);
   const [selectedCustType, setSelectedCustType] = useState<CustType | null>(null);
   const [loading, setLoading] = useState(true);
@@ -300,10 +305,39 @@ export default function PosPage() {
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false);
   const [isProformaPreviewOpen, setIsProformaPreviewOpen] = useState(false);
 
-  // Pending Carts state (Draft transactions held in localStorage)
+  // Pending Carts state (Draft transactions held in localStorage & tb_barang_keluar)
   const [pendingCarts, setPendingCarts] = useState<PendingCartItem[]>([]);
+  const [dbDraftCarts, setDbDraftCarts] = useState<PendingCartItem[]>([]);
+  const [loadingDrafts, setLoadingDrafts] = useState(false);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [isPendingCartsModalOpen, setIsPendingCartsModalOpen] = useState(false);
   const [pendingCartSearch, setPendingCartSearch] = useState('');
+
+  // Fetch draft transactions from database (tb_barang_keluar with status_keluar = 'd')
+  const fetchDbDrafts = useCallback(async () => {
+    setLoadingDrafts(true);
+    try {
+      const res = await fetch('/api/pos/drafts');
+      const json = await res.json();
+      if (res.ok && json.success && Array.isArray(json.data)) {
+        setDbDraftCarts(json.data);
+      }
+    } catch (e) {
+      console.error('Failed to fetch DB drafts:', e);
+    } finally {
+      setLoadingDrafts(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchDbDrafts();
+  }, [fetchDbDrafts]);
+
+  useEffect(() => {
+    if (isPendingCartsModalOpen) {
+      fetchDbDrafts();
+    }
+  }, [isPendingCartsModalOpen, fetchDbDrafts]);
 
   // Image Lightbox / Zoom Modal State
   const [previewImageModal, setPreviewImageModal] = useState<{
@@ -363,6 +397,7 @@ export default function PosPage() {
     setSplitAmount1(0);
     setSplitMethod2('DEBET - BCA');
     setSplitAmount2(0);
+    setActiveDraftId(null);
     try {
       localStorage.removeItem('pos_active_draft');
     } catch (e) {
@@ -934,14 +969,24 @@ export default function PosPage() {
   useEffect(() => {
     async function fetchMeta() {
       try {
-        const [custRes, akunRes, custTypeRes, imgRes] = await Promise.all([
+        const [custRes, akunRes, custTypeRes, imgRes, meRes] = await Promise.all([
           fetch('/api/pos/customers'),
           fetch('/api/pos/akuns'),
           fetch('/api/cust-type'),
           fetch('/api/pos/product-images').catch(() =>
             fetch('https://new-program.hayami.id/api/product-images?domain=https://hayami.id/apps/erp').catch(() => null)
           ),
+          fetch('/api/auth/me').catch(() => null),
         ]);
+        if (meRes && meRes.ok) {
+          const meJson = await meRes.json().catch(() => null);
+          if (meJson?.authenticated && meJson.user) {
+            setBranchInfo({
+              alamat: meJson.user.cabang_alamat || '',
+              nomor_telepon: meJson.user.cabang_telepon || '',
+            });
+          }
+        }
         const [custData, akunData, custTypeData] = await Promise.all([
           custRes.json(),
           akunRes.json(),
@@ -1257,6 +1302,26 @@ export default function PosPage() {
     return Math.max(0, calc);
   }, [subtotalAfterCustDisc, discInvoiceCalculated]);
 
+  // Quick cash amount suggestions for cashier popup
+  const quickCashAmounts: number[] = useMemo(() => {
+    if (grandTotal <= 0) return [];
+    const set = new Set<number>();
+    set.add(grandTotal); // Uang Pas
+    // Next 10.000
+    const next10k = Math.ceil(grandTotal / 10000) * 10000;
+    if (next10k > grandTotal) set.add(next10k);
+    // Next 50.000
+    const next50k = Math.ceil(grandTotal / 50000) * 50000;
+    if (next50k > grandTotal) set.add(next50k);
+    // Next 100.000
+    const next100k = Math.ceil(grandTotal / 100000) * 100000;
+    if (next100k > grandTotal) set.add(next100k);
+    // Next 500.000
+    const next500k = Math.ceil(grandTotal / 500000) * 500000;
+    if (next500k > grandTotal && set.size < 4) set.add(next500k);
+    return Array.from(set).sort((a, b) => a - b).slice(0, 4);
+  }, [grandTotal]);
+
   // Handle clicking product card -> Open Modal (matching Image 2)
   const handleOpenProductModal = (product: ProductCardData) => {
     setSelectedProduct(product);
@@ -1393,6 +1458,9 @@ export default function PosPage() {
       showToast('error', 'Keranjang belanja masih kosong!');
       return;
     }
+    if (paymentMethod === 'CASH' && (!cashAmount || cashAmount < grandTotal)) {
+      setCashAmount(grandTotal);
+    }
     setIsDetailSummaryOpen(true);
   };
 
@@ -1496,19 +1564,67 @@ export default function PosPage() {
     if (item.splitMethod2) setSplitMethod2(item.splitMethod2);
     if (item.splitAmount2 !== undefined) setSplitAmount2(item.splitAmount2);
 
-    // Remove restored cart from pending list
-    const updated = pendingCarts.filter((c) => c.id !== item.id);
+    // If it's a DB draft, track activeDraftId so checkout updates this exact transaction
+    if (item.id_transaksi || item.isDbDraft) {
+      setActiveDraftId(item.id_transaksi || item.id);
+    } else {
+      setActiveDraftId(null);
+    }
+
+    // Remove restored cart from pending lists
+    const updated = pendingCarts.filter((c) => c.id !== item.id && c.id !== item.id_transaksi);
     savePendingCartsToStorage(updated);
+    setDbDraftCarts((prev) => prev.filter((c) => c.id !== item.id && c.id !== item.id_transaksi));
 
     // Release stock_reserve (items go back to active cart, no longer need to be reserved)
     await updateStockReserve('release', item.cart);
 
     setIsPendingCartsModalOpen(false);
-    showToast('success', `Transaksi Cart (${item.customerName}) dimuat kembali!`);
+    showToast(
+      'success',
+      `Transaksi Cart (${item.customerName}${item.id_transaksi ? ` - ${item.id_transaksi}` : ''}) dimuat kembali!`
+    );
   };
+
+  // Auto-restore draft from URL (?continue_id=... or ?draft_id=...) on initial load
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const continueId = params.get('continue_id') || params.get('draft_id');
+      if (continueId) {
+        const loadDraftFromUrl = async () => {
+          try {
+            const res = await fetch(`/api/pos/drafts?id=${encodeURIComponent(continueId)}`);
+            const json = await res.json();
+            if (res.ok && json.success && Array.isArray(json.data) && json.data.length > 0) {
+              const draftItem = json.data[0];
+              handleRestorePendingCart(draftItem);
+            }
+          } catch (err) {
+            console.error('Failed to load continue_id draft:', err);
+          }
+        };
+        loadDraftFromUrl();
+      }
+    }
+  }, []);
 
   // Delete a pending cart from list
   const handleDeletePendingCart = async (id: string) => {
+    // Check if it's a DB draft from tb_barang_keluar
+    const dbDraft = dbDraftCarts.find((c) => c.id === id || c.id_transaksi === id);
+    if (dbDraft && (dbDraft.id_transaksi || dbDraft.isDbDraft)) {
+      const targetId = dbDraft.id_transaksi || dbDraft.id;
+      try {
+        await fetch(`/api/pos/drafts?id=${encodeURIComponent(targetId)}`, {
+          method: 'DELETE',
+        });
+        setDbDraftCarts((prev) => prev.filter((c) => c.id !== id && c.id_transaksi !== id));
+      } catch (e) {
+        console.error('Failed to delete DB draft:', e);
+      }
+    }
+
     const deletedItem = pendingCarts.find((c) => c.id === id);
     const updated = pendingCarts.filter((c) => c.id !== id);
     savePendingCartsToStorage(updated);
@@ -1547,6 +1663,7 @@ export default function PosPage() {
             .header { display: grid; grid-template-columns: 185px 1fr 285px; column-gap: 25px; align-items: start; margin-top: 14px; margin-bottom: 25px; }
             .logo img { width: 125px; display: block; margin-top: 4px; }
             .logo small { display: block; margin-top: 15px; letter-spacing: 2px; color: #666; font-size: 9px; font-weight: 700; white-space: nowrap; }
+            .logo .branch-info { margin-top: 8px; font-size: 10.5px; line-height: 1.4; color: #333; white-space: pre-line; }
             .address { line-height: 1.55; font-size: 13px; }
             .address .date { display: block; margin-bottom: 3px; font-size: 15px; font-weight: 700; }
             .address .customer { font-weight: 500; }
@@ -1628,6 +1745,16 @@ export default function PosPage() {
       }
     }
 
+    if (!isHutangTx && !isSplitTx) {
+      if (cashAmount > 0 && cashAmount < grandTotal) {
+        showToast(
+          'error',
+          `Uang yang dibayar (${formatCurrency(cashAmount)}) kurang dari Total Tagihan (${formatCurrency(grandTotal)})!`
+        );
+        return;
+      }
+    }
+
     setIsSubmitting(true);
     try {
       const payload = {
@@ -1647,7 +1774,8 @@ export default function PosPage() {
         top_hari: isHutangTx ? (Number(topHari) || 30) : 0,
         disc_invoice: discInvoiceCalculated,
         diskon_lusin_total: totalDiskonCustomer,
-        cash_amount: isHutangTx ? 0 : isSplitTx ? (splitAmount1 + splitAmount2) : (cashAmount || grandTotal),
+        cash_amount: isHutangTx ? 0 : isSplitTx ? (splitAmount1 + splitAmount2) : (cashAmount > 0 ? cashAmount : grandTotal),
+        existing_id_transaksi: activeDraftId || undefined,
         split_payments: isSplitTx
           ? [
               { metode: splitMethod1, nominal: splitAmount1 },
@@ -1668,6 +1796,8 @@ export default function PosPage() {
         showToast('success', 'Transaksi POS Berhasil!');
         setCheckoutSuccessTxId(data.id_transaksi);
         setCheckoutSuccessIsHutang(isHutangTx);
+        setActiveDraftId(null);
+        fetchDbDrafts();
         clearActiveDraft();
         // Reload products
         fetchProducts(1, searchQuery, true, selectedTipeFilter, selectedModelFilter);
@@ -1821,19 +1951,48 @@ export default function PosPage() {
           <div className="shrink-0 flex items-center">
             <button
               onClick={() => setIsPendingCartsModalOpen(true)}
-              title="Lihat Cart Pending"
+              title="Lihat Cart Pending / Draft Penjualan"
               className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-xl transition-all cursor-pointer flex items-center space-x-1.5 text-xs font-bold shadow-2xs"
             >
               <ShoppingCart className="w-4 h-4 text-amber-600" />
               <span>Cart</span>
-              {pendingCarts.length > 0 && (
+              {(pendingCarts.length + dbDraftCarts.length) > 0 && (
                 <span className="bg-amber-600 text-white text-[10px] font-extrabold px-1.5 py-0.2 rounded-full min-w-[18px] text-center">
-                  {pendingCarts.length}
+                  {pendingCarts.length + dbDraftCarts.length}
                 </span>
               )}
             </button>
           </div>
         </div>
+
+        {/* Banner Active Draft Transaction */}
+        {activeDraftId && (
+          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 shadow-xs">
+            <div className="flex items-center space-x-2.5">
+              <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                <ShoppingCart className="w-4 h-4" />
+              </div>
+              <div>
+                <span className="font-bold text-amber-950 text-xs">
+                  Sedang Melanjutkan Draft Penjualan: <code className="bg-amber-200/60 px-1.5 py-0.5 rounded text-amber-900 font-bold">{activeDraftId}</code>
+                </span>
+                <p className="text-[11px] text-amber-700 mt-0.5">
+                  Saat transaksi ini disubmit bayar, draft penjualan ini akan otomatis diperbarui menjadi selesai / lunas.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveDraftId(null);
+                showToast('success', 'Mode melanjutkan draft dinonaktifkan.');
+              }}
+              className="px-3 py-1.5 bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 rounded-xl font-bold text-xs transition-all shrink-0 cursor-pointer shadow-2xs"
+            >
+              Batalkan Lanjut Draft
+            </button>
+          </div>
+        )}
 
         {/* Main POS 2-Column Section */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -2983,6 +3142,9 @@ export default function PosPage() {
                           onClick={() => {
                             setPaymentMethod('CASH');
                             setSelectedAkun(selectedCashAccount || 'CASH');
+                            if (!cashAmount || cashAmount < grandTotal) {
+                              setCashAmount(grandTotal);
+                            }
                           }}
                           className={`py-2 px-3 rounded-xl border text-xs font-bold transition-all flex items-center justify-center space-x-1.5 cursor-pointer ${
                             paymentMethod === 'CASH'
@@ -3067,6 +3229,98 @@ export default function PosPage() {
                       )}
                     </div>
                   </div>
+
+                  {/* Cash Payment Controls (Uang Diterima & Kembalian) in Modal */}
+                  {paymentMethod === 'CASH' && selectedCashAccount !== 'SPLIT' && (
+                    <div className="mt-3 p-3.5 bg-gradient-to-br from-emerald-50/80 via-teal-50/40 to-slate-50 border border-emerald-300/80 rounded-2xl space-y-3 shadow-2xs">
+                      <div className="flex items-center justify-between pb-2 border-b border-emerald-200/70">
+                        <div className="flex items-center space-x-1.5 text-xs font-bold text-emerald-950">
+                          <div className="p-1 bg-emerald-600 text-white rounded-md shadow-2xs">
+                            <Banknote className="w-3.5 h-3.5" />
+                          </div>
+                          <span>Nominal Pembayaran Tunai &amp; Kembalian</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setCashAmount(grandTotal)}
+                          className="px-2.5 py-1 text-[10px] font-bold text-emerald-700 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 transition-colors cursor-pointer shadow-2xs"
+                        >
+                          Uang Pas ({formatCurrency(grandTotal)})
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+                        {/* Input Uang Diterima */}
+                        <div className="space-y-1.5">
+                          <label className="block text-[11px] font-bold text-slate-700">
+                            Uang Diterima / Bayar (Rp)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-3 top-2.5 text-xs font-bold text-slate-400">Rp</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={cashAmount || ''}
+                              onChange={(e) => {
+                                const val = Math.max(0, parseInt(e.target.value, 10) || 0);
+                                setCashAmount(val);
+                              }}
+                              placeholder={String(grandTotal)}
+                              className="w-full pl-9 pr-3 py-2 text-sm font-bold text-slate-900 bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                            />
+                          </div>
+                          {/* Quick Cash Buttons */}
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {quickCashAmounts.map((amt) => (
+                              <button
+                                key={amt}
+                                type="button"
+                                onClick={() => setCashAmount(amt)}
+                                className={`px-2 py-0.5 text-[10px] font-bold rounded-md border transition-all cursor-pointer ${
+                                  (cashAmount || grandTotal) === amt
+                                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                                    : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50 hover:border-emerald-300'
+                                }`}
+                              >
+                                {amt === grandTotal ? 'Uang Pas' : formatCurrency(amt)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Kembalian Display Box */}
+                        <div className="bg-white p-3 rounded-xl border border-emerald-200/90 shadow-2xs space-y-2">
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 block">
+                            Nominal Kembalian
+                          </span>
+                          <div className="flex items-baseline justify-between">
+                            <span className="text-xs text-slate-600 font-medium">Kembalian:</span>
+                            <span
+                              className={`text-base font-black ${
+                                (cashAmount > 0 ? cashAmount : grandTotal) >= grandTotal
+                                  ? 'text-emerald-700'
+                                  : 'text-rose-600'
+                              }`}
+                            >
+                              {(cashAmount > 0 ? cashAmount : grandTotal) >= grandTotal
+                                ? formatCurrency(Math.max(0, (cashAmount > 0 ? cashAmount : grandTotal) - grandTotal))
+                                : `- ${formatCurrency(grandTotal - (cashAmount > 0 ? cashAmount : grandTotal))}`}
+                            </span>
+                          </div>
+                          <div className="text-[10px] pt-1 border-t border-slate-100 flex items-center justify-between">
+                            <span className="text-slate-500">Status:</span>
+                            {(!cashAmount || cashAmount === grandTotal) ? (
+                              <span className="font-bold text-emerald-700">✓ Uang Pas</span>
+                            ) : cashAmount > grandTotal ? (
+                              <span className="font-bold text-emerald-700">✓ Ada Kembalian</span>
+                            ) : (
+                              <span className="font-bold text-rose-600">⚠ Kurang {formatCurrency(grandTotal - cashAmount)}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* SPLIT Controls in Modal */}
                   {paymentMethod === 'CASH' && selectedCashAccount === 'SPLIT' && (
@@ -3266,6 +3520,23 @@ export default function PosPage() {
                     <span className="font-extrabold text-slate-900 text-sm uppercase">GRAND TOTAL</span>
                     <span className="font-black text-emerald-700 text-lg">{formatCurrency(grandTotal)}</span>
                   </div>
+
+                  {paymentMethod === 'CASH' && selectedCashAccount !== 'SPLIT' && (
+                    <div className="pt-2 border-t border-dashed border-emerald-200/80 space-y-1">
+                      <div className="flex justify-between items-center text-slate-700 font-medium">
+                        <span>Uang Diterima (Bayar):</span>
+                        <span className="font-bold text-slate-900">
+                          {formatCurrency(cashAmount > 0 ? cashAmount : grandTotal)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center text-emerald-800 font-bold">
+                        <span>Kembalian:</span>
+                        <span className="font-black text-emerald-700 text-sm">
+                          {formatCurrency(Math.max(0, (cashAmount > 0 ? cashAmount : grandTotal) - grandTotal))}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -3323,6 +3594,16 @@ export default function PosPage() {
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img src="/images/hayami.png" alt="Hayami Logo" className="w-[125px] block mt-1" />
                     <small className="block mt-3.5 tracking-[2px] text-[#666] font-bold text-[9px] whitespace-nowrap">WEAR · GROW · PLAY</small>
+                    {(branchInfo.alamat || branchInfo.nomor_telepon) && (
+                      <div className="branch-info mt-2 text-[10.5px] leading-snug text-slate-700">
+                        {branchInfo.alamat && (
+                          <div className="whitespace-pre-line">{branchInfo.alamat}</div>
+                        )}
+                        {branchInfo.nomor_telepon && (
+                          <div className="mt-0.5">Telp: {branchInfo.nomor_telepon}</div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="address leading-relaxed text-[13px]">
@@ -3505,6 +3786,24 @@ export default function PosPage() {
                   <span className="font-bold text-slate-900">Total Tagihan:</span>
                   <span className="font-black text-emerald-700">{formatCurrency(grandTotal)}</span>
                 </div>
+                {paymentMethod === 'CASH' && selectedCashAccount !== 'SPLIT' && (
+                  <>
+                    <div className="flex justify-between text-xs pt-1 border-t border-slate-100 text-slate-700">
+                      <span>Uang Diterima (Bayar):</span>
+                      <span className="font-bold text-slate-900">
+                        {formatCurrency(cashAmount > 0 ? cashAmount : grandTotal)}
+                      </span>
+                    </div>
+                    {(cashAmount > 0 ? cashAmount : grandTotal) > grandTotal && (
+                      <div className="flex justify-between text-xs text-emerald-700 font-bold">
+                        <span>Kembalian:</span>
+                        <span>
+                          {formatCurrency((cashAmount > 0 ? cashAmount : grandTotal) - grandTotal)}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
 
               <div className="flex items-center space-x-3 pt-2">
@@ -3538,14 +3837,23 @@ export default function PosPage() {
         )}
         {/* 4. MODAL LIST TRANSAKSI CART PENDING */}
         {isPendingCartsModalOpen && (() => {
+          // Gabungkan DB drafts dengan localStorage pending carts (cegah duplikasi)
+          const allPendingCarts = [
+            ...dbDraftCarts,
+            ...pendingCarts.filter(
+              (p) => !dbDraftCarts.some((db) => db.id === p.id || (db.id_transaksi && db.id_transaksi === p.id))
+            ),
+          ];
+
           const lcSearch = pendingCartSearch.toLowerCase().trim();
           const filteredCarts = lcSearch
-            ? pendingCarts.filter(
+            ? allPendingCarts.filter(
                 (item) =>
-                  item.customerName.toLowerCase().includes(lcSearch) ||
-                  item.customerId.toLowerCase().includes(lcSearch)
+                  (item.customerName && item.customerName.toLowerCase().includes(lcSearch)) ||
+                  (item.customerId && item.customerId.toLowerCase().includes(lcSearch)) ||
+                  (item.id_transaksi && item.id_transaksi.toLowerCase().includes(lcSearch))
               )
-            : pendingCarts;
+            : allPendingCarts;
 
           return (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
@@ -3559,31 +3867,42 @@ export default function PosPage() {
                     <div>
                       <h3 className="font-bold text-slate-800 text-base">Daftar Transaksi Cart (Pending)</h3>
                       <p className="text-xs text-slate-500">
-                        {pendingCarts.length} cart tersimpan
+                        {allPendingCarts.length} cart tersimpan (termasuk draft penjualan)
                         {lcSearch && ` · ${filteredCarts.length} hasil`}
                       </p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPendingCartsModalOpen(false);
-                      setPendingCartSearch('');
-                    }}
-                    className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-lg transition-all cursor-pointer"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={() => fetchDbDrafts()}
+                      disabled={loadingDrafts}
+                      title="Refresh draft"
+                      className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-lg transition-all cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${loadingDrafts ? 'animate-spin text-amber-600' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsPendingCartsModalOpen(false);
+                        setPendingCartSearch('');
+                      }}
+                      className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-200/60 rounded-lg transition-all cursor-pointer"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Search Bar */}
-                {pendingCarts.length > 0 && (
+                {allPendingCarts.length > 0 && (
                   <div className="px-6 pt-4 pb-0 shrink-0">
                     <div className="relative">
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
                       <input
                         type="text"
-                        placeholder="Cari nama atau ID customer..."
+                        placeholder="Cari nama, ID customer, atau No. Transaksi (SO/Draft)..."
                         value={pendingCartSearch}
                         onChange={(e) => setPendingCartSearch(e.target.value)}
                         className="w-full pl-9 pr-9 py-2.5 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400/30 focus:border-amber-400 placeholder:text-slate-400 transition-all"
@@ -3604,14 +3923,19 @@ export default function PosPage() {
 
                 {/* Body */}
                 <div className="p-6 overflow-y-auto space-y-4">
-                  {pendingCarts.length === 0 ? (
+                  {loadingDrafts && allPendingCarts.length === 0 ? (
+                    <div className="text-center py-12 space-y-3">
+                      <RefreshCw className="w-6 h-6 animate-spin mx-auto text-amber-500" />
+                      <p className="text-sm font-semibold text-slate-600">Memuat data draft transaksi...</p>
+                    </div>
+                  ) : allPendingCarts.length === 0 ? (
                     <div className="text-center py-12 space-y-3">
                       <div className="w-12 h-12 bg-slate-100 text-slate-400 rounded-full flex items-center justify-center mx-auto">
                         <ShoppingCart className="w-6 h-6" />
                       </div>
                       <p className="text-sm font-semibold text-slate-600">Belum ada transaksi di Cart Pending</p>
                       <p className="text-xs text-slate-400 max-w-xs mx-auto">
-                        Gunakan tombol &quot;Tambah ke Cart&quot; pada detail transaksi untuk menyimpan draft sementara tanpa mengurangi stok.
+                        Gunakan tombol &quot;Tambah ke Cart&quot; pada detail transaksi untuk menyimpan draft sementara, atau draft penjualan dari List Penjualan akan muncul di sini otomatis.
                       </p>
                     </div>
                   ) : filteredCarts.length === 0 ? (
@@ -3623,10 +3947,14 @@ export default function PosPage() {
                       <p className="text-xs text-slate-400">Coba kata kunci lain atau hapus filter pencarian.</p>
                     </div>
                   ) : (
-                    filteredCarts.map((item) => (
+                    filteredCarts.map((item, cartIdx) => (
                       <div
-                        key={item.id}
-                        className="bg-white border border-slate-200 hover:border-amber-400 rounded-2xl p-4 shadow-xs transition-all space-y-3"
+                        key={item.id_transaksi || item.id || `pending-cart-${cartIdx}`}
+                        className={`border rounded-2xl p-4 shadow-xs transition-all space-y-3 ${
+                          item.id_transaksi || item.isDbDraft
+                            ? 'bg-amber-50/20 border-amber-200/90 hover:border-amber-400'
+                            : 'bg-white border-slate-200 hover:border-amber-400'
+                        }`}
                       >
                         {/* Top Header Row */}
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-100 pb-3 gap-2">
@@ -3636,6 +3964,11 @@ export default function PosPage() {
                               <span className="text-[10px] font-bold px-2 py-0.5 bg-slate-100 text-slate-600 rounded-md border border-slate-200">
                                 ID: {item.customerId}
                               </span>
+                              {(item.id_transaksi || item.isDbDraft) && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 bg-amber-100 text-amber-800 rounded-md border border-amber-300">
+                                  Draft Penjualan: {item.id_transaksi || item.id}
+                                </span>
+                              )}
                               {item.paymentMethod === 'HUTANG' ? (
                                 <span className="text-[10px] font-bold px-2 py-0.5 bg-rose-50 text-rose-600 rounded-md border border-rose-200">
                                   HUTANG
@@ -3662,10 +3995,10 @@ export default function PosPage() {
                           <span className="text-[11px] font-bold text-slate-500 block mb-1">
                             Ringkasan Barang ({item.totalPcs} pcs / {item.totalLusin} ls):
                           </span>
-                          <div className="flex flex-wrap gap-1.5">
-                            {item.cart.map((c) => (
+                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                            {item.cart.map((c, cIdx) => (
                               <span
-                                key={c.id}
+                                key={`${item.id_transaksi || item.id}-${c.id || cIdx}-${cIdx}`}
                                 className="inline-flex items-center px-2 py-1 bg-white text-slate-700 font-medium text-[11px] rounded-lg border border-slate-200"
                               >
                                 {c.id_bahan} {c.model} ({c.ukuran}) &times; {c.qty} pcs

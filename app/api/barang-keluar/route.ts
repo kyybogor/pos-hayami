@@ -183,19 +183,47 @@ export async function GET(request: NextRequest) {
       };
     });
 
-    // Calculate Summary Totals
+    // Calculate Summary Totals (including SPLIT rows from tb_pembayaran)
     let totalCash = 0;
     let totalDebet = 0;
     let totalTransfer = 0;
     let totalHutang = 0;
 
+    const addToBucket = (method: string, amount: number) => {
+      const ak = (method || '').trim().toUpperCase();
+      if (ak === 'CASH') totalCash += amount;
+      else if (ak.startsWith('DEBET') || ak.startsWith('EDC')) totalDebet += amount;
+      else if (ak.startsWith('TRANSFER')) totalTransfer += amount;
+      else if (ak.startsWith('HUTANG')) totalHutang += amount;
+      else totalCash += amount;
+    };
+
+    const splitTxIds = formattedData
+      .filter((item) => (item.akun || '').trim().toUpperCase() === 'SPLIT')
+      .map((item) => item.id_transaksi);
+
+    const splitPaymentsMap = new Map<string, { metode: string; nominal: number }[]>();
+    if (splitTxIds.length > 0) {
+      const [spRows] = await pool.query<RowDataPacket[]>(
+        `SELECT id_pembayaran, metode, nominal FROM tb_pembayaran WHERE id_pembayaran IN (?)`,
+        [splitTxIds]
+      );
+      for (const sp of spRows) {
+        const list = splitPaymentsMap.get(sp.id_pembayaran) || [];
+        list.push({ metode: sp.metode || 'CASH', nominal: Number(sp.nominal) || 0 });
+        splitPaymentsMap.set(sp.id_pembayaran, list);
+      }
+    }
+
     formattedData.forEach((item) => {
-      const ak = (item.akun || '').toUpperCase();
-      if (ak === 'CASH') totalCash += item.total_belanja;
-      else if (ak === 'DEBET' || ak === 'EDC') totalDebet += item.total_belanja;
-      else if (ak === 'TRANSFER') totalTransfer += item.total_belanja;
-      else if (ak === 'HUTANG') totalHutang += item.total_belanja;
-      else totalCash += item.total_belanja;
+      if ((item.akun || '').trim().toUpperCase() === 'SPLIT') {
+        const parts = splitPaymentsMap.get(item.id_transaksi);
+        if (parts && parts.length > 0) {
+          parts.forEach((p) => addToBucket(p.metode, p.nominal));
+          return;
+        }
+      }
+      addToBucket(item.akun, item.total_belanja);
     });
 
     return NextResponse.json({
